@@ -50,7 +50,9 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, Verdict, parse_descriptor
+from common.control.lease import begin_output_write
+
+from common.control import control_sink_descriptor, ControlSink, Verdict, parse_descriptor
 
 from device import (
     _RATED_MOTOR_CURRENT_A,
@@ -95,6 +97,7 @@ ARM_MOTOR_BASE = {"left": 11, "right": 21}
 STATE_MAX_HZ = 30.0
 
 
+@control_sink_descriptor
 def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
     """The 26-dimension action space, derived from what `arm`/`hand` enforce.
 
@@ -527,6 +530,7 @@ class TianyiServoPlugin:
                 command.cur = _RATED_MOTOR_CURRENT_A[motor_id]
                 commands.append(command)
         message.cmds = commands
+        begin_output_write()
         publisher.publish(message)
 
     def _publish_hand(self, publisher, closure):
@@ -541,6 +545,7 @@ class TianyiServoPlugin:
         # 0 as open. Backwards here turns "open" into "clench", which around an
         # object is the dangerous direction.
         message.position = [1.0 - float(value) for value in closure]
+        begin_output_write()
         publisher.publish(message)
 
     # ── 本体状态 ─────────────────────────────────────────────────────────────

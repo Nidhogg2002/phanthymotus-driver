@@ -15,7 +15,7 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 
 
 # Initial indoor visual-navigation envelope. These are deliberately far below
@@ -62,6 +62,7 @@ MOVING_STATES = {
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 
 
+@control_sink_descriptor
 def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
     """Return AS2W's bounded continuous chassis action space."""
     return {

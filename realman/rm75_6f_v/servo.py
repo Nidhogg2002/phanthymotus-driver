@@ -34,7 +34,7 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, Verdict, parse_descriptor
+from common.control import control_sink_descriptor, ControlSink, Verdict, parse_descriptor
 from common.vendor_runtime import action_schema, tool
 
 from device import JOINT_LIMITS_DEG, JOINT_MAX_SPEED_DEG_S, JOINT_NAMES
@@ -50,6 +50,7 @@ WATCHDOG_MS = 200
 MAX_OBS_AGE_MS = 300
 
 
+@control_sink_descriptor
 def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
     """The action space this arm accepts, in radians.
 

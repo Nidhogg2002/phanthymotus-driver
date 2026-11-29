@@ -663,3 +663,14 @@ def test_a_swallowed_command_stream_is_visible_to_the_card_upstream():
     muted = _card(dry_run=True, rotate_only=True)._info()["control_interface"]
     assert muted["dry_run"] is True and muted["rotate_only"] is True
     assert muted["mode"] == "twist", "still a valid descriptor"
+
+
+def test_evidence_shortens_native_velocity_duration():
+    card = _card()
+    msg = _command([.2, 0., 0., 0., 0., 0.])
+    stamp = msg["stamp_ms"]
+    msg["obs_stamp_ms"] = stamp-800
+    msg["state_evidence"] = dict(schema="motus.state_evidence/1", capture_stamp_ms=stamp-800,
+        estimate_stamp_ms=stamp, valid_until_ms=stamp+25, source="camera", revision=1)
+    assert _sink(card).submit(msg).applied
+    assert 0 < card._client.durations[-1] <= .025

@@ -4,6 +4,8 @@ import json
 import math
 import re
 import time
+
+from common.control.lease import current_output_lease, check_output_lease
 import uuid
 from contextlib import contextmanager
 from urllib.parse import urlparse
@@ -105,6 +107,19 @@ def motion_readiness(data):
     if data.get('compliant_enable') is not False:
         return {'ready': False, 'reason': 'Compliance/drag mode must be explicitly disabled for MoveJ'}
     return {'ready': True, 'reason': None}
+
+
+async def _send_stream_packet(ws, packet, timeout):
+    # wait_for schedules a separate task. Check again in that task, after
+    # scheduling and before handing any bytes to the socket.
+    async def send():
+        check_output_lease()
+        await ws.send_json(packet)
+
+    lease = current_output_lease()
+    if lease is not None:
+        timeout = min(timeout, lease.remaining_ms() / 1000)
+    await asyncio.wait_for(send(), timeout)
 
 
 class RobotReader:
@@ -489,9 +504,9 @@ class RobotReader:
         if not status['available'] or not motion_readiness(status['data'])['ready'] or status['data'].get('motor') != 'OK':
             raise MoveError('ServoJ robot status not ready', False)
         try:
-            await asyncio.wait_for(self.ws.send_json({'title': 'request_servoj', 'accid': self.serial,
+            await _send_stream_packet(self.ws, {'title': 'request_servoj', 'accid': self.serial,
                 'guid': str(uuid.uuid4()), 'timestamp': int(time.time() * 1000),
-                'data': {'q': q, 'filter_ratio': 1.0}}), .02)
+                'data': {'q': q, 'filter_ratio': 1.0}}, .02)
         except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise MoveError('ServoJ submission uncertain; no retry', None) from exc
 
@@ -529,8 +544,8 @@ class RobotReader:
         sent = False
         try:
             try:
-                await asyncio.wait_for(ws.send_json({'title': title, 'accid': serial, 'guid': guid,
-                    'timestamp': int(time.time() * 1000), 'data': data}), 5)
+                await _send_stream_packet(ws, {'title': title, 'accid': serial, 'guid': guid,
+                    'timestamp': int(time.time() * 1000), 'data': data}, 5)
                 sent = True
                 reply = await asyncio.wait_for(future, self.settings['response_timeout_seconds'])
             except (OSError, aiohttp.ClientError, asyncio.TimeoutError) as exc:

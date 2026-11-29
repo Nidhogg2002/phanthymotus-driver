@@ -13,7 +13,9 @@ from pathlib import Path
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control.lease import OutputLeaseExpired, current_output_lease, use_output_lease
+
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 from skeleton import skeleton_stream, JOINT_NAMES
 from vendor import ARM_LOWER, ARM_UPPER, HEAD_RAD_LIMITS, motion_readiness, reject_constant
 
@@ -37,6 +39,7 @@ GRIPPER_INDICES = (7, 15)
 GRIPPER_MAX_VELOCITY = 2.0  # normalized opening/s, application envelope
 
 
+@control_sink_descriptor
 def build_descriptor(expected_hz=DEFAULT_EXPECTED_HZ):
     lower = list(SERVO_LOWER[:7]) + [0.] + list(SERVO_LOWER[7:14]) + [0.] + list(SERVO_LOWER[14:])
     upper = list(SERVO_UPPER[:7]) + [1.] + list(SERVO_UPPER[7:14]) + [1.] + list(SERVO_UPPER[14:])
@@ -185,11 +188,16 @@ class ArmServoPlugin:
         self.gripper_target = None
         self.deadline = 0.
 
+    def _apply_with_deadline(self, values, gripper, expires_at_ms):
+        self._pending_deadline = min(self._pending_deadline, expires_at_ms / 1000)
+        self._apply(values, gripper)
+
     def _apply(self, values, gripper):
         if gripper is not None:
             raise ValueError('夹爪须填写18维values的索引7和15，不接受单独gripper字段')
         self.target = [values[i] for i in ARM_INDICES]
         self.gripper_target = tuple(values[i] for i in GRIPPER_INDICES)
+        self.target_lease = current_output_lease()
         self.deadline = self._pending_deadline
         self.applied += 1
         if self.output_task is None or self.output_task.done():
@@ -260,6 +268,8 @@ class ArmServoPlugin:
                         break
                     if token.get('error'):
                         raise ValueError(token['error'])
+                    if self.gripper_task.done():
+                        self.gripper_task = asyncio.create_task(self._gripper_output(token))
                     q, current_stamp = self._feedback()
                     if current_stamp != stamp:
                         if current_stamp < stamp:
@@ -273,9 +283,22 @@ class ArmServoPlugin:
                     self.max_output_gap = max(self.max_output_gap, dt)
                     if max(abs(a-b) for a,b in zip(q, limiter.q)) > TRACKING_LIMIT:
                         raise ValueError('实际关节与当前输出轨迹偏差超过8度')
-                    target = limiter.step(self.target, max(1e-6, dt))
+                    accepted_target = self.target
+                    target = limiter.step(accepted_target, max(1e-6, dt))
                     if not self.dry_run:
-                        await self.reader.send_arm_servoj(target, token)
+                        try:
+                            with use_output_lease(self.target_lease):
+                                await self.reader.send_arm_servoj(target, token)
+                        except OutputLeaseExpired:
+                            if self.target is accepted_target:
+                                break
+                            # The old waypoint never reached the socket. Resume
+                            # the newer target from measured joint feedback.
+                            q, stamp = self._feedback()
+                            limiter = Limiter(q)
+                            changed_at = last = time.monotonic()
+                            sent = 0
+                            continue
                         self.commands += 1
                     sent += 1
                     last = now
@@ -290,6 +313,9 @@ class ArmServoPlugin:
                 self.gripper_task.cancel()
                 await asyncio.gather(self.gripper_task, return_exceptions=True)
                 self.gripper_task = None
+            # A renewal can arrive while the retiring gripper task joins.
+            if self.running and not self.paused and self.target is not None:
+                self.output_task = asyncio.create_task(self._output())
 
     async def _gripper_output(self, token):
         """Paired latest-target commands; ACK waiting never blocks 300 Hz ServoJ."""
@@ -303,7 +329,13 @@ class ArmServoPlugin:
                     self._conflict(token)
                     self._feedback()
                     if not self.dry_run:
-                        await self.reader.send_arm_grippers(target, token)
+                        try:
+                            with use_output_lease(self.target_lease):
+                                await self.reader.send_arm_grippers(target, token)
+                        except OutputLeaseExpired:
+                            if self.gripper_target is target:
+                                return
+                            continue
                         self.gripper_commands += 1
                     previous = target
                 await asyncio.sleep(1 / self.descriptor.expected_hz)
@@ -351,7 +383,7 @@ class ArmServoPlugin:
                 raise ValueError('ROS订阅尚未初始化')
             self._conflict()
             self.loop = asyncio.get_running_loop()
-            self.sink = ControlSink(self.descriptor, self._apply, on_watchdog=self._clear, on_abort=self._clear)
+            self.sink = ControlSink(self.descriptor, self._apply, apply_with_deadline=self._apply_with_deadline, on_watchdog=self._clear, on_abort=self._clear)
             self.input_topic = topic
             self.running, self.paused, self.error = True, False, None
             try:

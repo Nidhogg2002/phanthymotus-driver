@@ -16,6 +16,8 @@ import struct
 import subprocess
 import threading
 import time
+
+from common.control.lease import check_output_lease
 from datetime import datetime
 
 
@@ -302,7 +304,10 @@ class BasicServerClient:
             self._connect()
             self._ensure_reader()
             message_id = self._next_id()
-            self._socket.sendall(encode_frame(message_id, message_type, command, items))
+            frame = encode_frame(message_id, message_type, command, items)
+            if items and any(items.values()):
+                check_output_lease()
+            self._socket.sendall(frame)
             return {"state": "sent", "transport": "TCP", "message_id": message_id,
                     "type": int(message_type), "command": int(command)}
 

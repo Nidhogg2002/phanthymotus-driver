@@ -15,6 +15,8 @@ import ssl
 import struct
 import threading
 import time
+
+from common.control.lease import check_output_lease
 import urllib.request
 from array import array
 from pathlib import Path
@@ -1065,6 +1067,8 @@ class PantherDevice:
             if self._drive_pub is not None:
                 msg = self._twist_type()
                 msg.linear.x, msg.linear.y, msg.angular.z = values[0], values[1], values[5]
+                if moving:
+                    check_output_lease()
                 self._drive_pub.publish(msg)
             return matched
 

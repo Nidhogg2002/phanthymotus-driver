@@ -456,3 +456,37 @@ def test_releasing_on_silence_is_available_but_opt_in():
     plugin._hold()
     assert plugin._left_hand_pub.published[0].position == [1.0] * 6   # open
     assert plugin._right_hand_pub.published[0].position == [1.0] * 6
+
+
+def test_multiwriter_skips_both_hands_after_arm_output_consumes_lease():
+    from common.control.lease import OutputLease, OutputLeaseExpired, use_output_lease
+    plugin = wired_plugin()
+    samples = iter([10, 21])
+    with use_output_lease(OutputLease(20, lambda: next(samples))), pytest.raises(OutputLeaseExpired):
+        plugin._apply([0.] * 14 + [.5] * 12, None)
+    assert len(plugin._arm_pub.published) == 1
+    assert not plugin._left_hand_pub.published
+    assert not plugin._right_hand_pub.published
+
+def test_partial_joint_publication_latches_hold_and_never_replays():
+    from common.control import ControlSink, Verdict
+    plugin = wired_plugin()
+    plugin._release_hands = True
+    now = [1000]
+    original = plugin._arm_pub.publish
+    def consume_lease(message):
+        original(message)
+        now[0] += 51
+    plugin._arm_pub.publish = consume_lease
+    sink = ControlSink(plugin._descriptor, plugin._apply, on_abort=plugin._hold,
+                       clock=lambda: now[0], wall_clock=lambda: 1000)
+    message = _message([0.] * 14 + [.5] * 12, 1000)
+    message.update(obs_stamp_ms=200, state_evidence=dict(schema='motus.state_evidence/1',
+        capture_stamp_ms=200, estimate_stamp_ms=1000, valid_until_ms=1050, source='camera', revision=1))
+    assert sink.submit(message).verdict == Verdict.ABORTED
+    assert sink.aborted and sink.holding
+    assert len(plugin._arm_pub.published) == 1
+    for hand in (plugin._left_hand_pub, plugin._right_hand_pub):
+        assert [msg.position for msg in hand.published] == [[1.] * 6]
+    assert sink.submit(message).verdict == Verdict.ABORTED
+    assert len(plugin._arm_pub.published) == 1

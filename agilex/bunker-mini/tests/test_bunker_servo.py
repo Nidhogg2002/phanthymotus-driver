@@ -162,3 +162,16 @@ def test_binding_failure_never_requests_can_mode_and_can_failure_unbinds():
             start(d)
     assert len(d.removed) == 1
     assert not d.servo.running
+
+
+def test_evidence_installs_absolute_can_target_deadline():
+    from unittest.mock import Mock
+    d = device()
+    start(d)
+    d.can.set_target = Mock()
+    stamp = int(time.time() * 1000)
+    before = time.monotonic()
+    evidence = dict(schema="motus.state_evidence/1", capture_stamp_ms=stamp-800,
+                    estimate_stamp_ms=stamp, valid_until_ms=stamp+25, source="depth", revision=1)
+    d.servo.on_command(command(stamp_ms=stamp, obs_stamp_ms=stamp-800, state_evidence=evidence))
+    assert before < d.can.set_target.call_args.kwargs["expires_at"] <= time.monotonic()+.025

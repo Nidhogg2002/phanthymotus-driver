@@ -12,7 +12,7 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 from slamtec_velocity import (ChassisBusy, CommandLeaseExpired,
                               SlamtecVelocityBackend, StaleVelocityCommand)
 
@@ -186,6 +186,7 @@ def _step_limits(hz, linear_acceleration, angular_acceleration):
     return [linear_step, 1e-6, 1e-6, 1e-6, 1e-6, angular_step]
 
 
+@control_sink_descriptor
 def build_descriptor(hz=10.0, max_vx=0.3, max_wz=1.0, min_vx=0.0,
                      linear_acceleration=0.3, angular_acceleration=2.0,
                      response=None):
@@ -465,7 +466,7 @@ class LocoServoPlugin:
         self._yielded = False
         self._input_topic = topic.strip()
         self._barrier_ms = int(time.time() * 1000)
-        self._sink = ControlSink(self._parsed_descriptor, self._apply,
+        self._sink = ControlSink(self._parsed_descriptor, self._apply, apply_with_deadline=self._apply_with_deadline,
                                  on_watchdog=self._soft_hold, on_abort=self._soft_hold)
         self._sink.rebase([0.0] * 6)
         try:
@@ -787,6 +788,15 @@ class LocoServoPlugin:
         values[5] = max(-self._wz_limit, min(self._wz_limit, values[5]))
         turn["shaped_wz"] = round(values[5], 4)
         return values, turn
+
+    def _apply_with_deadline(self, values, gripper, expires_at_ms):
+        # Native IPC uses Unix milliseconds. Sample wall time first so the
+        # conversion cannot add time spent between the two clock reads.
+        wall_ms = time.time() * 1000
+        native_deadline = math.floor(wall_ms + expires_at_ms - time.monotonic() * 1000)
+        self._command_deadline_ms = min(self._command_deadline_ms, native_deadline)
+        self._last_timing["execution_deadline_basis"] = "state_evidence"
+        self._apply(values, gripper)
 
     def _apply(self, values, _gripper=None):
         # Run after sink freshness/shape/arbitration checks: invalid input must

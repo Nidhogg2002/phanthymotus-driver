@@ -901,3 +901,21 @@ def test_repeat_publish_cannot_outlive_explicit_pause():
         if pauser is not None:
             pauser.join(timeout=2)
         card._stop_repeat()
+
+
+def test_repeat_worker_cannot_refresh_expired_evidence_even_before_sink_tick():
+    from common.control.lease import OutputLease
+    loco = FakeLoco()
+    card = _card(loco=loco)
+    card._target = (.4, 0., 0.)
+    card._target_lease = OutputLease(100., lambda: 101.)
+    card._sink = None
+    card._start_repeat()
+    try:
+        deadline = time.monotonic() + 1
+        while not loco.published and time.monotonic() < deadline:
+            time.sleep(.005)
+    finally:
+        card._stop_repeat()
+    assert loco.published and set(loco.published) == {(0., 0., 0.)}
+    assert card._target == (0., 0., 0.)

@@ -54,7 +54,9 @@ import math
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control.lease import current_output_lease, use_output_lease, check_output_lease, OutputLeaseExpired
+
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 from common.control.sink import Outcome, Verdict
 
 AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
@@ -254,6 +256,7 @@ def _step_limit(accel: float, floor: float) -> float:
     return max(accel, floor)
 
 
+@control_sink_descriptor
 def build_descriptor(calibration: Calibration,
                      expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
     """The action space, in SI units, whatever the SDK happens to take.
@@ -956,7 +959,11 @@ class LocoServoPlugin:
                     if self._sink is not None:
                         self._tick_watchdog(self._sink)
                     if not self._dry_run and not self._paused:
-                        self._publish(*self._target)
+                        try:
+                            with use_output_lease(getattr(self, "_target_lease", None)):
+                                self._publish(*self._target)
+                        except OutputLeaseExpired:
+                            self._hold()
             self._repeat_stop.wait(period)
 
     def _set_activity(self, state: str, event: str, reason: str = ""):
@@ -996,12 +1003,16 @@ class LocoServoPlugin:
         has no way to tell us that happened.
         """
         try:
+            if nx or ny or nz:
+                check_output_lease()
             if self._loco is not None and hasattr(self._loco, "publish_velocity"):
                 self._loco.publish_velocity(nx, ny, nz)
             elif self._high_ctrl is not None:
                 self._high_ctrl.publish_cmd(nx, ny, nz, _default_cmd(), 0)
             else:
                 return
+        except OutputLeaseExpired:
+            raise
         except Exception as exc:                              # noqa: BLE001
             self._sdk_errors += 1
             # Logged on the transition and every hundredth after: at 50 Hz a
@@ -1044,6 +1055,7 @@ class LocoServoPlugin:
             self._applied += 1
             target = self._calibration.to_normalised(vx, vy, wz)
             self._target = target
+            self._target_lease = current_output_lease()
 
             if self._dry_run:
                 if target != self._last_dry_run_target:

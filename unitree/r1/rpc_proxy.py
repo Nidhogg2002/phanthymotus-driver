@@ -13,6 +13,8 @@ import multiprocessing
 import threading
 import time
 
+from common.control.lease import current_output_lease
+
 
 def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.Queue,
                 network_iface: str):
@@ -142,6 +144,11 @@ def _rpc_worker(cmd_queue: multiprocessing.Queue, result_queue: multiprocessing.
                         "elapsed_s": round(time.monotonic() - t_seq, 2)}})
                 continue  # next cmd
 
+            if method == "SetVelocity" and "expires_at_ms" in cmd:
+                remaining = cmd["expires_at_ms"] / 1000 - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("velocity lease expired while queued")
+                args = (*args[:3], min(args[3], remaining))
             fn = getattr(client, method)
             result = fn(*args, **kwargs)
             result_queue.put({"seq": seq, "result": result})
@@ -179,8 +186,12 @@ class RpcProxy:
                       flush=True)
             self._seq += 1
             seq = self._seq
-            self._cmd_q.put({"client": client, "method": method, "args": args,
-                             "kwargs": kwargs, "seq": seq})
+            cmd = {"client": client, "method": method, "args": args, "kwargs": kwargs, "seq": seq}
+            lease = current_output_lease()
+            if method == "SetVelocity" and lease is not None:
+                lease.remaining_ms()
+                cmd["expires_at_ms"] = lease.expires_at_ms
+            self._cmd_q.put(cmd)
             t0 = time.monotonic()
             while True:
                 remaining = timeout - (time.monotonic() - t0)

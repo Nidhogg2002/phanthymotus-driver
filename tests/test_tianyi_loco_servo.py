@@ -2160,3 +2160,14 @@ def test_follow_shaping_config_applies_without_stopping(setup):
     assert "wz_limit" in schema["x-action-params"]["config"]["params"]
     assert "yaw_latency_gain" not in schema["properties"]
     assert "yaw_latency_gain" not in schema["x-action-params"]["config"]["params"]
+
+
+def test_evidence_deadline_reaches_native_chassis_worker(setup):
+    plugin = start(setup)
+    msg = command(setup)
+    stamp = msg["stamp_ms"]
+    msg["obs_stamp_ms"] = stamp - 800
+    msg["state_evidence"] = dict(schema="motus.state_evidence/1", capture_stamp_ms=stamp-800,
+        estimate_stamp_ms=stamp, valid_until_ms=stamp+25, source="depth", revision=1)
+    send(plugin, msg)
+    assert plugin._backend.deadlines[-1] == pytest.approx(stamp+25, abs=1)

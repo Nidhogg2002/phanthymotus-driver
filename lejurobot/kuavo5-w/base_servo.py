@@ -10,7 +10,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 
-from common.control import ControlSink
+from common.control.lease import OutputLeaseExpired, current_output_lease
+from common.control import control_sink_descriptor, ControlSink
 from base_limits import LINEAR_LIMIT, ANGULAR_LIMIT
 
 
@@ -72,6 +73,7 @@ def footprint_from_polygon(points, padding=0.):
                           'factory planner envelope, not measured full-body clearance'}
 
 
+@control_sink_descriptor
 def build_descriptor(footprint=None):
     descriptor = {'control_interface': 'motus.control/1', 'mode': 'twist', 'dof': 6,
             'joint_names': ['vx', 'vy', 'vz', 'wx', 'wy', 'wz'],
@@ -297,6 +299,10 @@ class BaseServo:
 
     def _fresh(self):
         self._current()
+        lease = current_output_lease()
+        if lease is not None:
+            lease.remaining_ms()
+            return True
         command = self._command
         now = time.time()*1000
         if (now-command['stamp_ms'] > min(command['ttl_ms'], 300)
@@ -306,25 +312,31 @@ class BaseServo:
 
     def _apply(self, values, _gripper=None):
         # Zero/lease acquisition uses the same guarded path as base_drive.
-        if self._lease is None:
+        acquired = self._lease is None
+        if acquired:
             lease = self.bundle.start_motion('base', self.PREFIX, (3,),
                 lambda: self.bundle.twist('/cmd_vel'), self._current,
                 request_epoch=self._epoch, notify=False)
             with self._lock:
                 self._lease = lease
         with self._lock:
-            if not self._fresh():
-                self._hold()
-                return
-            aid, _, generation, *_ = self._lease
-            if not self.bundle.tracker.current('base', aid):
-                raise InterruptedError('base servo ownership was cancelled')
-            self.bundle.require_base_control(self.PREFIX)
-            if self.bundle.ros1.connection != (True, generation):
-                raise ConnectionError('connection changed during base servo')
-            scale = min(1., LINEAR_LIMIT / max(math.hypot(values[0], values[1]), 1e-12))
-            self.bundle.twist('/cmd_vel', x=values[0]*scale, y=values[1]*scale, yaw=values[5])
-            self._applied += 1
+            try:
+                if not self._fresh():
+                    self._hold()
+                    return
+                aid, _, generation, *_ = self._lease
+                if not self.bundle.tracker.current('base', aid):
+                    raise InterruptedError('base servo ownership was cancelled')
+                self.bundle.require_base_control(self.PREFIX)
+                if self.bundle.ros1.connection != (True, generation):
+                    raise ConnectionError('connection changed during base servo')
+                scale = min(1., LINEAR_LIMIT / max(math.hypot(values[0], values[1]), 1e-12))
+                self.bundle.twist('/cmd_vel', x=values[0]*scale, y=values[1]*scale, yaw=values[5])
+                self._applied += 1
+            except OutputLeaseExpired:
+                if acquired:
+                    self._hold()
+                raise
 
     def _hold(self):
         # Watchdog hold is resumable on a new fresh frame. Explicit pause is

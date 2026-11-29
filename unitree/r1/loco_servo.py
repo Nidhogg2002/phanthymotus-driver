@@ -51,7 +51,9 @@ import json
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control.lease import current_output_lease
+
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 
 # Taken from the quantities `loco`'s own tool schema declares for this chassis,
 # rather than transcribed from a datasheet a second time — two copies of a limit
@@ -177,6 +179,7 @@ AXIS_NAMES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 DOF = 6
 
 
+@control_sink_descriptor
 def build_descriptor(expected_hz: float = DEFAULT_EXPECTED_HZ) -> dict:
     return {
         "control_interface": "motus.control/1",
@@ -760,7 +763,9 @@ class LocoServoPlugin:
         # own `move` has always reported `ret`, and this card missed it when it
         # copied the pattern.
         # A bounded duration, never `Move(..., True)` — see COMMAND_LEASE_S.
-        ret = self._client.SetVelocity(vx, vy, wz, COMMAND_LEASE_S)
+        lease = current_output_lease()
+        duration = COMMAND_LEASE_S if lease is None else min(COMMAND_LEASE_S, lease.remaining_ms() / 1000)
+        ret = self._client.SetVelocity(vx, vy, wz, duration)
         if ret != 0:
             self._sdk_errors += 1
             self._last_ret = ret

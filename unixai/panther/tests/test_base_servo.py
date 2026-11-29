@@ -73,6 +73,21 @@ class StreamTest(unittest.TestCase):
         self.servo._inbox.put((message, self.clock.mono()))
         self.servo._step()
 
+    def test_delayed_capture_expires_at_advertised_proof_deadline(self):
+        schema = self.servo.info()["control_interface"]["state_evidence_schema"]
+        self.assertEqual(schema, "motus.state_evidence/1")
+        msg = command(self.clock)
+        now = msg["stamp_ms"]
+        msg["obs_stamp_ms"] = now - 800
+        msg["state_evidence"] = dict(schema=schema, source="camera", revision=1,
+                                     capture_stamp_ms=now - 800, estimate_stamp_ms=now,
+                                     valid_until_ms=now + 20)
+        self.send(msg)
+        self.assertGreater(self.device.output[-1][0], 0)
+        self.clock.advance(.021)
+        self.servo._step()
+        self.assertEqual(self.device.output[-1], ZERO)
+
     def test_command_is_bounded_and_explicit_zero_is_immediate(self):
         self.send(command(self.clock))
         self.assertAlmostEqual(self.device.output[-1][0], .03)

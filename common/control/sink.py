@@ -84,7 +84,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from . import rotation
-from .descriptor import SCHEMA, Descriptor, parse_descriptor
+from .lease import OutputLease, OutputLeaseExpired, use_output_lease
+from .descriptor import SCHEMA, STATE_EVIDENCE_SCHEMA, Descriptor, parse_descriptor
 
 
 class Verdict(str, Enum):
@@ -157,6 +158,9 @@ class ControlSink:
             is used as-is.
         apply: `(values: tuple[float, ...], gripper: float | None) -> None`.
             Called only for commands that pass every check.
+        apply_with_deadline: optional apply(values, gripper, monotonic_expires_at_ms)
+            for writers retaining a command beyond the call. Synchronous transports
+            can use check_output_lease immediately before their device write.
         on_watchdog: called once when `watchdog_ms` elapses with no valid
             command. Defaults to a no-op meaning "hold"; a driver that can do
             better — decelerate to a stop, return to a safe pose — should pass
@@ -184,6 +188,7 @@ class ControlSink:
         descriptor,
         apply,
         *,
+        apply_with_deadline=None,
         on_watchdog=None,
         on_abort=None,
         escalate_after: int = 5,
@@ -216,6 +221,7 @@ class ControlSink:
         self._advisory_indices = self.descriptor.advisory_indices
 
         self._apply = apply
+        self._apply_with_deadline = apply_with_deadline
         self._on_watchdog = on_watchdog
         self._on_abort = on_abort if on_abort is not None else on_watchdog
         self._escalate_after = escalate_after
@@ -240,9 +246,10 @@ class ControlSink:
         self._holder_seen_ms: int = 0
         self._seq_by_source: dict[str, int] = {}
 
+        self._evidence_expires_at_ms: float | None = None
         self._active = False           # has anything ever been applied
         self._holding = False          # watchdog has fired and not yet cleared
-        # The two stops. `_latched` is force-torque: nothing runs until reset().
+        # A force/torque fault or uncertain multi-axis output latches until reset().
         # `_stood_down` is watchdog escalation: the next command that passes
         # every check resumes. See the header for why they differ.
         self._latched = False
@@ -288,8 +295,31 @@ class ControlSink:
             return self._count(outcome)
 
         gripper = message.get("gripper")
-        self._apply(values, float(gripper) if gripper is not None else None)
+        gripper = float(gripper) if gripper is not None else None
+        if "state_evidence" in message:
+            lease = OutputLease(expires_at_ms, self._clock)
+            try:
+                with use_output_lease(lease):
+                    lease.remaining_ms()
+                    if self._apply_with_deadline is None:
+                        self._apply(values, gripper)
+                    else:
+                        self._apply_with_deadline(values, gripper, expires_at_ms)
+            except Exception as exc:
+                if lease.progress.attempted:
+                    # Some axes may have moved. The previous joint baseline is
+                    # no longer reliable; abort after releasing the write lease.
+                    self._record_source(message, now)
+                    return self._count(self._abort(f"uncertain partial output: {exc}"))
+                if isinstance(exc, OutputLeaseExpired):
+                    return self._count(Outcome(Verdict.DROPPED, str(exc)))
+                raise
+        else:
+            self._apply(values, gripper)
 
+        if "state_evidence" in message:
+            self._record_source(message, now)
+        self._evidence_expires_at_ms = expires_at_ms if "state_evidence" in message else None
         self._last_values = values
         self._last_apply_ms = now
         self._active = True
@@ -322,7 +352,9 @@ class ControlSink:
 
         now = self._clock()
         since = now - (self._last_apply_ms or now)
-        if since < self.descriptor.watchdog_ms:
+        evidence_expired = (self._evidence_expires_at_ms is not None
+                            and now >= self._evidence_expires_at_ms)
+        if since < self.descriptor.watchdog_ms and not evidence_expired:
             return None
 
         # One strike per elapsed watchdog period, not one per tick — otherwise
@@ -333,6 +365,7 @@ class ControlSink:
             return None
 
         self._last_watchdog_ms = now
+        self._evidence_expires_at_ms = None
         self._holding = True
         self._watchdog_strikes += 1
 
@@ -416,6 +449,7 @@ class ControlSink:
         self._holder_priority = 0
         self._holder_seen_ms = 0
         self._seq_by_source.clear()
+        self._evidence_expires_at_ms = None
         self._active = False
         self._holding = False
         self._latched = False
@@ -425,7 +459,7 @@ class ControlSink:
 
     @property
     def aborted(self) -> bool:
-        """Refusing everything until `reset()` — i.e. force-torque only.
+        """Refusing all commands following a latched physical fault.
 
         A stood-down sink is not aborted in this sense: it is holding and will
         resume on its own. `stats()["stood_down"]` is where to look for that.
@@ -516,6 +550,33 @@ class ControlSink:
             return Outcome(Verdict.REJECTED, "source is required and must be a string")
         return None
 
+    def _evidence_lease(self, evidence, obs_stamp, stamp, now) -> Outcome | float:
+        if self.descriptor.state_evidence_schema != STATE_EVIDENCE_SCHEMA:
+            return Outcome(Verdict.REJECTED, "state evidence was not advertised")
+        if not isinstance(evidence, dict) or evidence.get("schema") != STATE_EVIDENCE_SCHEMA:
+            return Outcome(Verdict.REJECTED, "unsupported state evidence schema")
+        source, revision = evidence.get("source"), evidence.get("revision")
+        if not isinstance(source, str) or not source.strip():
+            return Outcome(Verdict.REJECTED, "state evidence source must be a nonempty string")
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            return Outcome(Verdict.REJECTED, "state evidence revision must be a nonnegative integer")
+        capture = evidence.get("capture_stamp_ms")
+        estimate = evidence.get("estimate_stamp_ms")
+        until = evidence.get("valid_until_ms")
+        if not all(_finite_number(value) for value in (capture, estimate, until)):
+            return Outcome(Verdict.REJECTED, "state evidence timestamps must be finite")
+        if capture != obs_stamp or not 0 <= capture <= estimate <= stamp < until:
+            return Outcome(Verdict.REJECTED, "inconsistent state evidence timestamps")
+        if stamp - now > (self._future_tolerance_ms or 0):
+            return Outcome(Verdict.REJECTED, "evidenced command timestamp is in the future")
+        # Drivers without an observation age setting still bound estimate age.
+        max_age = self.descriptor.max_obs_age_ms or self.descriptor.watchdog_ms
+        effective_now = max(now, stamp)
+        remaining = min(until - effective_now, max_age - (effective_now - estimate))
+        if remaining <= 0:
+            return Outcome(Verdict.DROPPED, "state evidence expired")
+        return remaining
+
     def _check_freshness(self, message: dict, now: float) -> Outcome | float:
         """2. Age and ordering. Return the remaining output lease on success.
 
@@ -552,7 +613,14 @@ class ControlSink:
             return Outcome(Verdict.DROPPED, f"expired: {age} ms old, ttl {int(ttl)} ms")
 
         max_obs_age = self.descriptor.max_obs_age_ms
-        if max_obs_age is not None and obs_age is not None:
+        if "state_evidence" in message:
+            evidence_lease = self._evidence_lease(message["state_evidence"], obs_stamp, stamp, now)
+            if isinstance(evidence_lease, Outcome):
+                return evidence_lease
+            remaining = min(remaining, ttl, evidence_lease)
+            if remaining <= 0:
+                return Outcome(Verdict.DROPPED, "evidenced command lease expired")
+        elif max_obs_age is not None and obs_age is not None:
             obs_remaining = max_obs_age - obs_age
             if obs_remaining < 0 or (obs_remaining == 0 and self._require_live_lease):
                 return Outcome(Verdict.DROPPED,
@@ -597,11 +665,16 @@ class ControlSink:
         # Record the seq only once the message has won arbitration; an outranked
         # source must not advance its own counter, or the command it sends after
         # winning the channel back would look like a replay.
+        if "state_evidence" not in message:
+            self._record_source(message, now)
+        return None
+
+    def _record_source(self, message, now):
+        source = message["source"]
         self._seq_by_source[source] = message["seq"]
         self._holder = source
-        self._holder_priority = priority
+        self._holder_priority = int(message.get("priority", 0))
         self._holder_seen_ms = now
-        return None
 
     def _clamp_step(self, values: tuple[float, ...]):
         """4. Limit how far one step may move. Clamp, do not reject.
@@ -711,7 +784,7 @@ class ControlSink:
     # ── helpers ──────────────────────────────────────────────────────────────
 
     def _abort(self, reason: str) -> Outcome:
-        """Force-torque. Latches: only `reset()` gets out of this."""
+        """Latch a physical fault until reset."""
         self._latched = True
         self._holding = True
         if self._on_abort is not None:

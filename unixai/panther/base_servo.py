@@ -16,7 +16,9 @@ import re
 import threading
 import time
 
-from common.control import ControlSink, Verdict, parse_descriptor
+from common.control.lease import current_output_lease, use_output_lease, OutputLeaseExpired
+
+from common.control import control_sink_descriptor, ControlSink, Verdict, parse_descriptor
 
 INPUT_TOPIC = "/actucore/navi/cmd"
 MAX_HZ = 20.
@@ -28,6 +30,7 @@ RESUME_LOG_INTERVAL_S = 2.0
 ZERO = (0.,) * 6
 
 
+@control_sink_descriptor
 def descriptor(config, drive_config):
     def positive(key, default):
         value = config.get(key, default)
@@ -312,6 +315,7 @@ class BaseServoPlugin:
         matched = self._dry_run or self.device.servo_publish(values)
         if any(values) and not matched:
             raise RuntimeError("nonzero stream output has no matched subscriber")
+        self._output_lease = current_output_lease()
         self._values = values
         self._last_publish = self._last_apply = time.monotonic()
         self._zero_count = 0 if any(values) or not matched else self._zero_count + 1
@@ -397,7 +401,12 @@ class BaseServoPlugin:
             if self._reserved and now - self._last_publish >= 1 / MAX_HZ:
                 if self._running and not self._paused and self._lease_until > now and any(self._values):
                     if not self._dry_run:
-                        self.device.servo_publish(self._values)
+                        try:
+                            with use_output_lease(self._output_lease):
+                                self.device.servo_publish(self._values)
+                        except OutputLeaseExpired:
+                            self._hold("command expiry")
+                            self._zero()
                     self._last_publish = now
                 else:
                     if any(self._values):

@@ -1245,3 +1245,161 @@ def test_a_non_boolean_advisory_is_refused():
     raw["groups"][1]["advisory"] = "false"
     with pytest.raises(DescriptorError, match="advisory"):
         parse_descriptor(raw)
+
+
+EVIDENCE_SCHEMA = "motus.state_evidence/1"
+
+
+def evidence_command(clock, **updates):
+    capture = clock.now - 800
+    evidence = dict(schema=EVIDENCE_SCHEMA, capture_stamp_ms=capture,
+                    estimate_stamp_ms=clock.now - 20, valid_until_ms=clock.now + 50,
+                    source="depth", revision=0)
+    evidence.update(updates)
+    return message(clock, [0, 0], obs_stamp_ms=capture, state_evidence=evidence)
+
+
+def evidence_descriptor():
+    raw = descriptor_dict(state_evidence_schema=EVIDENCE_SCHEMA)
+    raw["rate"]["max_obs_age_ms"] = 500
+    return raw
+
+
+@pytest.mark.parametrize("bound,expected", [("proof", 50), ("estimate", 10),
+                                             ("ttl", 30), ("watchdog", 200)])
+def test_evidence_lease_each_bound_with_delayed_capture(bound, expected):
+    wall, mono = FakeClock(), FakeClock(9000)
+    raw = evidence_descriptor()
+    msg = evidence_command(wall)
+    msg["ttl_ms"] = 1000
+    if bound != "proof":
+        msg["state_evidence"]["valid_until_ms"] = wall.now + 1200
+    if bound == "estimate":
+        msg["state_evidence"]["estimate_stamp_ms"] = wall.now - 490
+    if bound == "ttl":
+        msg["ttl_ms"] = 30
+    sink = ControlSink(raw, Recorder(), clock=mono, wall_clock=wall)
+    ordinary = dict(msg)
+    del ordinary["state_evidence"]
+    assert sink.submit(ordinary).verdict == Verdict.DROPPED
+    outcome = sink.submit(msg)
+    assert outcome.verdict == Verdict.APPLIED
+    assert outcome.expires_at_ms == mono.now + expected
+
+
+@pytest.mark.parametrize("updates, verdict", [
+    ({"capture_stamp_ms": 0}, Verdict.REJECTED),
+    ({"capture_stamp_ms": True}, Verdict.REJECTED),
+    ({"estimate_stamp_ms": float("nan")}, Verdict.REJECTED),
+    ({"estimate_stamp_ms": 999199}, Verdict.REJECTED),
+    ({"estimate_stamp_ms": 1000001}, Verdict.REJECTED),
+    ({"estimate_stamp_ms": 999499}, Verdict.DROPPED),
+    ({"valid_until_ms": 999979}, Verdict.REJECTED),
+    ({"valid_until_ms": float("inf")}, Verdict.REJECTED),
+    ({"valid_until_ms": 1000000}, Verdict.REJECTED),
+    ({"source": " "}, Verdict.REJECTED),
+    ({"revision": True}, Verdict.REJECTED),
+    ({"revision": -1}, Verdict.REJECTED),
+    ({"schema": "other"}, Verdict.REJECTED),
+])
+def test_invalid_evidence_cannot_acquire_or_advance_sequence(updates, verdict):
+    clock, recorder = FakeClock(), Recorder()
+    sink = make_sink(clock, recorder, evidence_descriptor())
+    bad = evidence_command(clock, **updates)
+    assert sink.submit(bad).verdict == verdict
+    assert not recorder.calls
+    assert sink.submit(message(clock, [0, 0], source="lower", priority=1)).verdict == Verdict.APPLIED
+    assert sink.submit(evidence_command(clock)).verdict == Verdict.APPLIED
+
+
+def test_unadvertised_or_malformed_evidence_on_fresh_capture_is_rejected():
+    clock = FakeClock()
+    msg = evidence_command(clock, capture_stamp_ms=clock.now, estimate_stamp_ms=clock.now)
+    msg["obs_stamp_ms"] = clock.now
+    assert make_sink(clock, Recorder()).submit(msg).verdict == Verdict.REJECTED
+    msg["state_evidence"] = None
+    assert make_sink(clock, Recorder(), evidence_descriptor()).submit(msg).verdict == Verdict.REJECTED
+    with pytest.raises(DescriptorError, match="state_evidence_schema"):
+        parse_descriptor(descriptor_dict(state_evidence_schema="unsupported"))
+
+
+def test_tick_holds_on_evidenced_lease_and_accepts_renewal():
+    clock, holds = FakeClock(), []
+    sink = make_sink(clock, Recorder(), evidence_descriptor(),
+                     on_watchdog=lambda: holds.append(clock.now))
+    assert sink.submit(evidence_command(clock)).verdict == Verdict.APPLIED
+    clock.advance(49)
+    assert sink.tick() is None
+    clock.advance(1)
+    assert sink.tick().verdict == Verdict.DROPPED
+    assert holds == [clock.now]
+    assert sink.tick() is None
+    fresh = evidence_command(clock)
+    fresh["seq"] = 2
+    assert sink.submit(fresh).verdict == Verdict.APPLIED
+    assert not sink.holding
+    clock.advance(10)
+    assert sink.submit(message(clock, [0, 0], seq=3)).verdict == Verdict.APPLIED
+    clock.advance(40)
+    assert sink.tick() is None
+
+
+@pytest.mark.parametrize("estimate_lead", [0, 1000])
+def test_future_command_cannot_move_evidence_deadline_forward_without_skew_policy(estimate_lead):
+    clock = FakeClock()
+    msg = evidence_command(clock, estimate_stamp_ms=clock.now+estimate_lead,
+                           valid_until_ms=clock.now+1200)
+    msg["stamp_ms"] = clock.now + 1000
+    assert make_sink(clock, Recorder(), evidence_descriptor()).submit(msg).verdict == Verdict.REJECTED
+
+
+def test_consistent_evidence_expired_on_arrival_cannot_extend_existing_lease():
+    clock, holds = FakeClock(), []
+    sink = make_sink(clock, Recorder(), evidence_descriptor(),
+                     on_watchdog=lambda: holds.append(clock.now))
+    first = evidence_command(clock)
+    assert sink.submit(first).verdict == Verdict.APPLIED
+    clock.advance(40)
+    delayed = evidence_command(clock, estimate_stamp_ms=clock.now-20,
+                               valid_until_ms=clock.now)
+    delayed.update(stamp_ms=clock.now-10, seq=2)
+    assert sink.submit(delayed).verdict == Verdict.DROPPED
+    clock.advance(10)
+    assert sink.tick().verdict == Verdict.DROPPED
+    assert holds == [clock.now]
+    renewed = evidence_command(clock)
+    renewed["seq"] = 2
+    assert sink.submit(renewed).verdict == Verdict.APPLIED
+
+
+@pytest.mark.parametrize("ttl,until,estimate_age,expected", [
+    (10, 150, 0, 10), (100, 51, 0, 6), (100, 150, 496, 4)])
+def test_accepted_clock_skew_cannot_expand_evidenced_lease(ttl, until, estimate_age, expected):
+    clock = FakeClock()
+    msg = evidence_command(clock, estimate_stamp_ms=clock.now+45-estimate_age,
+                           valid_until_ms=clock.now+until)
+    msg.update(stamp_ms=clock.now+45, ttl_ms=ttl)
+    outcome = make_sink(clock, Recorder(), evidence_descriptor(), future_tolerance_ms=50).submit(msg)
+    assert outcome.expires_at_ms == clock.now+expected
+
+
+def test_negative_capture_has_no_wall_clock_provenance():
+    clock = FakeClock()
+    msg = evidence_command(clock, capture_stamp_ms=-1)
+    msg["obs_stamp_ms"] = -1
+    assert make_sink(clock, Recorder(), evidence_descriptor()).submit(msg).verdict == Verdict.REJECTED
+
+
+def test_output_lease_crossing_in_apply_does_not_renew_owner_or_sequence():
+    from common.control.lease import check_output_lease
+    clock = FakeClock()
+    moved = []
+    def apply(values, _gripper):
+        clock.advance(51)
+        check_output_lease()
+        moved.append(values)
+    sink = make_sink(clock, apply, evidence_descriptor())
+    assert sink.submit(evidence_command(clock)).verdict == Verdict.DROPPED
+    assert sink.stats()["holder"] is None
+    assert moved == []
+    assert sink.submit(message(clock, [0, 0])).applied

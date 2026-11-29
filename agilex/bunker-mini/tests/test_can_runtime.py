@@ -161,3 +161,21 @@ def test_odometry_window_preserves_receive_wall_timestamp():
 
     assert rows == [(1_800_000_000_123,
                      [0.15, None, None, None, None, None])]
+
+
+def test_can_writer_rechecks_deadline_after_waiting_for_send_lock():
+    from contextlib import contextmanager
+    can = BunkerCAN({}, "can1")
+    can._bus, can._stop = FakeBus(), FakeStop()
+    can._system_state = dict(vehicle_state=protocol.VEHICLE_NORMAL, control_mode=protocol.CONTROL_CAN)
+    can._system_state_at = 10.
+    now = [10.]
+    @contextmanager
+    def blocked_until_expiry():
+        now[0] = 10.1
+        yield
+    can._send_lock = blocked_until_expiry()
+    with patch("can_runtime.time.monotonic", side_effect=lambda: now[0]), patch.dict(sys.modules, {"can": _can_module()}):
+        can.set_target(.1, .2, expires_at=10.05)
+        can._transmit_loop()
+    assert all(bytes(msg.data) == bytes(8) for msg, _ in can._bus.sent)

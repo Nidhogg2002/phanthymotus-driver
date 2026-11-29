@@ -154,9 +154,10 @@ class BunkerCAN:
     def _transmit_loop(self) -> None:
         period = 1.0 / COMMAND_HZ
         while not self._stop.wait(period):
-            now = time.monotonic()
             with self._lock:
+                now = time.monotonic()
                 target = self._target
+                deadline = self._target_deadline
                 active = target is not None and now < self._target_deadline
                 system = self._system_state
                 status_fresh = now - self._system_state_at <= STATUS_TIMEOUT_S
@@ -185,29 +186,35 @@ class BunkerCAN:
                     self._tx_active = False
                     active = False
             if active and target is not None:
-                self._send_motion(*target)
+                self._send_motion(*target, expires_at=deadline)
             elif was_active:
                 # One explicit zero on stop/lease expiry; silence then lets the
                 # chassis' own 500 ms communication watchdog remain a backup.
                 self._send_motion(0.0, 0.0)
 
-    def _send_frame(self, arbitration_id: int, data: bytes) -> None:
+    def _send_frame(self, arbitration_id: int, data: bytes, *, expires_at=None) -> None:
         import can
 
         if self._bus is None:
             raise RuntimeError("CAN bus is not open")
         frame = can.Message(arbitration_id=arbitration_id, data=data,
                             is_extended_id=False)
-        with self._send_lock:
-            self._bus.send(frame, timeout=0.05)
+        with self._send_lock, self._lock:
+            timeout = .05
+            if expires_at is not None:
+                remaining = expires_at - time.monotonic()
+                if remaining <= 0 or self._target is None or self._target_deadline != expires_at:
+                    return
+                timeout = min(timeout, remaining)
+            self._bus.send(frame, timeout=timeout)
         with self._lock:
             self._last_tx_at = time.monotonic()
             self._last_tx_error = ""
 
-    def _send_motion(self, linear: float, angular: float) -> None:
+    def _send_motion(self, linear: float, angular: float, *, expires_at=None) -> None:
         try:
             data = protocol.encode_motion_command(linear, angular)
-            self._send_frame(protocol.MOTION_COMMAND_ID, data)
+            self._send_frame(protocol.MOTION_COMMAND_ID, data, expires_at=expires_at)
         except Exception as exc:
             with self._lock:
                 self._last_tx_error = f"{type(exc).__name__}: {exc}"
@@ -262,11 +269,11 @@ class BunkerCAN:
             time.sleep(0.02)
         raise RuntimeError("未收到 CAN 控制模式反馈；检查遥控器控制权后重试")
 
-    def set_target(self, linear: float, angular: float, lease_s: float = 0.35) -> None:
+    def set_target(self, linear: float, angular: float, lease_s: float = 0.35, *, expires_at=None) -> None:
         linear, angular = self.validate_target(linear, angular)
         with self._lock:
             self._target = (linear, angular)
-            self._target_deadline = time.monotonic() + lease_s
+            self._target_deadline = time.monotonic() + lease_s if expires_at is None else expires_at
             self._target_cancel_reason = None
 
     def target_status(self) -> dict:

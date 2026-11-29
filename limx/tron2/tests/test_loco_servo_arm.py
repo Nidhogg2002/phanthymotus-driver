@@ -156,6 +156,77 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         self.assertEqual(self.p.reader.sent, [])
 
+    async def test_evidence_expiry_stops_independent_output_before_watchdog(self):
+        await self.start()
+        self.p.watchdog_task.cancel()
+        await asyncio.gather(self.p.watchdog_task, return_exceptions=True)
+        m = message(ttl=200)
+        stamp = m['stamp_ms']
+        m['obs_stamp_ms'] = stamp-800
+        m['state_evidence'] = dict(schema='motus.state_evidence/1', capture_stamp_ms=stamp-800,
+            estimate_stamp_ms=stamp, valid_until_ms=stamp+25, source='camera', revision=1)
+        await feed(self.p, m)
+        self.assertTrue(self.p.reader.sent)
+        await asyncio.sleep(.02)
+        count = len(self.p.reader.sent)
+        await asyncio.sleep(.02)
+        self.assertEqual(len(self.p.reader.sent), count)
+        self.assertIsNone(self.p.target)
+
+    async def test_expiry_from_old_arm_and_gripper_awaits_keeps_admitted_renewal(self):
+        from common.control.lease import OutputLeaseExpired
+        await self.start()
+        blocked = [asyncio.Event(), asyncio.Event()]
+        release = asyncio.Event()
+        async def interrupt_old(index, original, value, token):
+            if not blocked[index].is_set():
+                blocked[index].set()
+                await release.wait()
+                raise OutputLeaseExpired('old operation expired')
+            return await original(value, token)
+
+        import functools
+        for index, name in enumerate(('send_arm_servoj', 'send_arm_grippers')):
+            original = getattr(self.p.reader, name)
+            setattr(self.p.reader, name, functools.partial(interrupt_old, index, original))
+        first = message(ttl=200)
+        stamp = first['stamp_ms']
+        first['state_evidence'] = dict(schema='motus.state_evidence/1', capture_stamp_ms=stamp,
+            estimate_stamp_ms=stamp, valid_until_ms=stamp+80, source='camera', revision=1)
+        await feed(self.p, first)
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in blocked)), .1)
+        renewal = message(seq=2, ttl=200)
+        renewal['values'][7], renewal['values'][15] = .201, .799
+        await feed(self.p, renewal)
+        self.assertEqual(self.p.applied, 2)
+        release.set()
+        await asyncio.sleep(.015)
+        self.assertTrue(self.p.reader.sent)
+        self.assertTrue(self.p.reader.gripper_sent)
+        self.assertIsNotNone(self.p.target)
+        self.assertFalse(self.p.paused)
+
+    async def test_renewal_while_retiring_gripper_joins_starts_new_output(self):
+        await self.start()
+        closing, release = asyncio.Event(), asyncio.Event()
+        async def slow_teardown(token):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                closing.set()
+                await release.wait()
+        original = self.p._gripper_output
+        self.p._gripper_output = slow_teardown
+        await feed(self.p, message(ttl=45))
+        await asyncio.wait_for(closing.wait(), .2)
+        self.p._gripper_output = original
+        await feed(self.p, message(seq=2, ttl=200))
+        count = self.p.commands
+        release.set()
+        await asyncio.sleep(.02)
+        self.assertGreater(self.p.commands, count)
+        self.assertTrue(self.p.reader.gripper_sent)
+
     async def test_valid_stream_controls_head_and_cancels_on_pause(self):
         await self.start()
         m = message();m['values'][16] += .01;m['values'][17] -= .01

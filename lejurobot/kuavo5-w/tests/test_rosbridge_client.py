@@ -52,6 +52,12 @@ class RosbridgeClientTests(unittest.TestCase):
         self.assertTrue(self.sock.ready.wait(1))
         return thread, results, errors
 
+    def test_expired_output_skips_velocity_write_after_advertisement(self):
+        from common.control.lease import OutputLease, OutputLeaseExpired, use_output_lease
+        with use_output_lease(OutputLease(10, lambda: 11)), self.assertRaises(OutputLeaseExpired):
+            self.client.publish("/cmd_vel", "geometry_msgs/Twist", {"linear": {"x": .1}})
+        self.assertEqual([packet["op"] for packet in self.sock.sent], ["advertise"])
+
     def test_publish_advertises_once(self):
         for _ in range(2):
             self.client.publish("/cmd_vel", "geometry_msgs/Twist", {"linear": {"x": 0.1}})

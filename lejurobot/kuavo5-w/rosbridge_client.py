@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import threading
 import time
+
+from common.control.lease import check_output_lease
 from uuid import uuid4
 
 import websocket
@@ -141,6 +143,8 @@ class RosbridgeClient:
             if self._publishers.get(topic) != message_type:
                 self._send_advertisement(topic, message_type)
                 self._publishers[topic] = message_type
+            if topic == "/cmd_vel" and any(any(axis.values()) for axis in message.values()):
+                check_output_lease()
             self._send({"op": "publish", "id": f"pub:{topic}",
                         "topic": topic, "msg": message})
 

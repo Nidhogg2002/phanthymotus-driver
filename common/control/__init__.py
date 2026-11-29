@@ -34,6 +34,8 @@ from .descriptor import (
     EEF_POSE_QUAT,
     EEF_POSE_STRIDE,
     SCHEMA,
+    STATE_EVIDENCE_SCHEMA,
+    control_sink_descriptor,
     Descriptor,
     Group,
     parse_descriptor,
@@ -42,6 +44,8 @@ from .sink import ControlSink, Outcome, Verdict
 
 __all__ = [
     "SCHEMA",
+    "STATE_EVIDENCE_SCHEMA",
+    "control_sink_descriptor",
     "EEF_POSE_STRIDE",
     "EEF_POSE_QUAT",
     "Descriptor",

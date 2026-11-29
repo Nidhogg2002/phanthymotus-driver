@@ -24,6 +24,8 @@ import urllib.request
 import subprocess
 import threading
 import time
+
+from common.control.lease import check_output_lease
 import uuid
 from pathlib import Path
 from datetime import datetime
@@ -762,6 +764,8 @@ class LocoPlugin:
             # rate-limit wait: a cancelled rotation must not restart motion.
             if cancel_event is not None and cancel_event.is_set():
                 return
+            if x or y or z:
+                check_output_lease()
             self._high_ctrl.publish_cmd(x, y, z, action_cmd, index)
             self._last_cmd_time = time.monotonic()
 

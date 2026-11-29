@@ -3,12 +3,13 @@
 import json
 import math
 
-from common.control import ControlSink, parse_descriptor
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 from common.vendor_runtime import tool
 
 WATCHDOG_MS = 300
 
 
+@control_sink_descriptor
 def build_descriptor(config):
     linear = float(config.get("max_linear_m_s", 1.0))
     angular = math.radians(float(config.get("max_angular_deg_s", 60)))
@@ -61,12 +62,16 @@ class BunkerServo:
 
     def _new_sink(self):
         return ControlSink(self.descriptor, self._apply,
+                           apply_with_deadline=self._apply_with_deadline,
                            on_watchdog=self.device.can.stop_motion,
                            on_abort=self.device.can.stop_motion)
 
     def _apply(self, values, _gripper):
         # set_target revalidates fresh chassis state and critical fault flags.
         self.device.can.set_target(values[0], values[5], lease_s=WATCHDOG_MS / 1000)
+
+    def _apply_with_deadline(self, values, _gripper, expires_at_ms):
+        self.device.can.set_target(values[0], values[5], expires_at=expires_at_ms / 1000)
 
     def on_command(self, message):
         with self.device._motion_lock:

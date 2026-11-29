@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import threading
 
+from common.control.lease import check_output_lease
 from common.vendor_runtime import jsonable
 
 
@@ -203,6 +204,8 @@ class RM75SDKClient:
             self._check_owner(_owner)
             if not self.connected or self._robot is None:
                 raise ConnectionError("RM75 SDK is not connected")
+            if method == "rm_movej_canfd":
+                check_output_lease()
             code = int(getattr(self._robot, method)(*args))
             if code != 0:
                 raise RuntimeError(f"{method} failed with RealMan SDK code {code}")

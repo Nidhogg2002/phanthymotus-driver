@@ -88,6 +88,12 @@ class SDKOwnershipTests(unittest.TestCase):
         self.client._handle = types.SimpleNamespace(id=1)
         self.owner = self.client.exclusive_client()
 
+    def test_expired_evidence_never_reaches_sdk(self):
+        from common.control.lease import OutputLease, OutputLeaseExpired, use_output_lease
+        with use_output_lease(OutputLease(10, lambda: 11)), self.assertRaises(OutputLeaseExpired):
+            self.client.command("rm_movej_canfd", [1] * 6, False)
+        self.robot.rm_movej_canfd.assert_not_called()
+
     def test_register_reads_forward_arguments_and_validate_sdk_result(self):
         self.robot.rm_get_rm_plus_reg.return_value = (0, [10, 100])
         self.assertEqual(self.owner.call("rm_get_rm_plus_reg", 1220, 2), [10, 100])

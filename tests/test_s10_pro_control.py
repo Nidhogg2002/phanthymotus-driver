@@ -2481,3 +2481,16 @@ def test_basic_server_default_pin_matches_verified_robot_certificate():
     service = yaml.safe_load((DRIVER / "deploy" / "service.yml").read_text())
     environment = service["deep-robotics-s10-pro"]["environment"]
     assert f"S10_BASIC_SERVER_TLS_SHA256=${{S10_BASIC_SERVER_TLS_SHA256:-{DEFAULT_TLS_SHA256_FINGERPRINT}}}" in environment
+
+
+def test_evidence_expiring_during_connect_does_not_send_velocity(monkeypatch):
+    from common.control.lease import OutputLease, OutputLeaseExpired, use_output_lease
+    from unittest.mock import Mock
+    client = BasicServerClient({"basic_server": {"enabled": True}})
+    now = [10]
+    monkeypatch.setattr(client, "_connect", lambda: now.__setitem__(0, 21))
+    monkeypatch.setattr(client, "_ensure_reader", lambda: None)
+    client._socket = Mock()
+    with use_output_lease(OutputLease(20, lambda: now[0])), pytest.raises(OutputLeaseExpired):
+        client.send(0x00100001, 0x00110002, {"X": .1})
+    client._socket.sendall.assert_not_called()

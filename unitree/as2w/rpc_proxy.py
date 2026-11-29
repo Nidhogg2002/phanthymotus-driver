@@ -3,6 +3,8 @@ import multiprocessing
 import threading
 import time
 
+from common.control.lease import current_output_lease
+
 
 def _install_logsafe():
     try:
@@ -35,8 +37,10 @@ def _serve(commands, results, interface, kind):
         command = commands.get()
         if command is None:
             return
-        request_id, method, args = command
+        request_id, method, args, *deadline = command
         try:
+            if deadline and time.monotonic() * 1000 >= deadline[0]:
+                raise ValueError("velocity lease expired while queued")
             if kind == "sport" and method == "GetState":
                 state = {}
                 code = client.GetState(state)
@@ -77,7 +81,12 @@ class _RpcChannel:
         with self._lock:
             self._next_request_id += 1
             request_id = self._next_request_id
-            self._commands.put((request_id, method, args))
+            message = (request_id, method, args)
+            lease = current_output_lease()
+            if method == "Move" and lease is not None:
+                lease.remaining_ms()
+                message += (lease.expires_at_ms,)
+            self._commands.put(message)
             deadline = time.monotonic() + self._timeout
             while True:
                 remaining = deadline - time.monotonic()

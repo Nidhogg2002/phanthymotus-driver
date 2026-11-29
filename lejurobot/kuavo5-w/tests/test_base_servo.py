@@ -60,6 +60,40 @@ class BaseServoTests(unittest.TestCase):
         self.assertEqual(self.call('base_servo','stop')['state'], 'idle')
         self.assertEqual(self.start()['state'], 'ready')
 
+    def test_delayed_measured_evidence_reaches_guarded_base(self):
+        info = self.start()
+        schema = info['control_interface']['state_evidence_schema']
+        stamp = int(time.time()*1000)
+        self.send(stamp_ms=stamp, obs_stamp_ms=stamp-800,
+                  state_evidence=dict(schema=schema, source='camera', revision=1,
+                                      capture_stamp_ms=stamp-800, estimate_stamp_ms=stamp,
+                                      valid_until_ms=stamp+240))
+        self.assertTrue(wait_until(lambda: self.servo._applied == 1))
+        self.assertTrue(self.nonzero())
+        self.assertTrue(wait_until(lambda: self.servo._lease is None))
+
+    def test_evidence_expiring_during_acquisition_releases_new_base_lease(self):
+        schema = self.start()['control_interface']['state_evidence_schema']
+        entered, release = threading.Event(), threading.Event()
+        original = self.bundle.start_motion
+        def slow_start(*args, **kwargs):
+            result = original(*args, **kwargs)
+            entered.set()
+            release.wait(1)
+            return result
+        with patch.object(self.bundle, "start_motion", side_effect=slow_start):
+            stamp = int(time.time()*1000)
+            self.send(stamp_ms=stamp, obs_stamp_ms=stamp-800,
+                      state_evidence=dict(schema=schema, source='camera', revision=1,
+                                          capture_stamp_ms=stamp-800, estimate_stamp_ms=stamp,
+                                          valid_until_ms=stamp+100))
+            self.assertTrue(entered.wait(.5))
+            time.sleep(.101)
+            release.set()
+            self.assertTrue(wait_until(lambda: (self.servo._last or {}).get('verdict') == 'dropped'))
+            self.assertIsNone(self.servo._lease)
+            self.assertFalse(self.nonzero())
+
     def test_stream_relay_watchdog_and_recovery(self):
         self.start();self.send()
         self.assertTrue(wait_until(lambda:self.servo._applied == 1))

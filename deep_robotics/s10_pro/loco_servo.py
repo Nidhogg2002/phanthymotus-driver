@@ -7,13 +7,15 @@ import os
 import threading
 import time
 
-from common.control import ControlSink, parse_descriptor
+from common.control.lease import OutputLeaseExpired
+from common.control import control_sink_descriptor, ControlSink, parse_descriptor
 from domain_bridge import CoreSubscriber
 
 AXES = ["vx", "vy", "vz", "wx", "wy", "wz"]
 VX_LIMIT, VY_LIMIT, WZ_LIMIT = 1.67, 0.4, 1.0
 
 
+@control_sink_descriptor
 def build_descriptor(expected_hz=10.0):
     return {
         "control_interface": "motus.control/1", "mode": "twist", "dof": 6,
@@ -242,6 +244,8 @@ class S10LocoServoPlugin:
             if isinstance(ret, dict) and ret.get("ErrorCode", 0) not in (0, "0"):
                 raise RuntimeError(f"native velocity command rejected: {ret.get('ErrorCode')}")
             self._applied += 1
+        except OutputLeaseExpired:
+            raise
         except Exception:
             self._refused += 1
             # A failed send cannot satisfy ControlSink's watchdog. Hold the

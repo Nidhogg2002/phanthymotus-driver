@@ -14,9 +14,20 @@ wrong place. `parse_descriptor` therefore rejects rather than defaults.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import wraps
 import math
 
 SCHEMA = "motus.control/1"
+STATE_EVIDENCE_SCHEMA = "motus.state_evidence/1"
+
+
+def control_sink_descriptor(build):
+    """Advertise the evidence contract implemented by the shared receiver."""
+    @wraps(build)
+    def advertised(*args, **kwargs):
+        return {**build(*args, **kwargs), "state_evidence_schema": STATE_EVIDENCE_SCHEMA}
+    return advertised
+
 
 # Modes a driver may declare. The set is deliberately small: each one is a
 # different contract about what `values` means, and a mode nobody implements is
@@ -147,6 +158,8 @@ class Descriptor:
     # can therefore distinguish a measurement from a vendor claim or estimate.
     response: dict = field(default_factory=dict)
     raw: dict = field(default_factory=dict, repr=False)
+
+    state_evidence_schema: str | None = None
 
     @property
     def has_force_torque(self) -> bool:
@@ -297,6 +310,10 @@ def parse_descriptor(raw: dict) -> Descriptor:
             f"descriptor.control_interface must be {SCHEMA!r}, got {interface!r}"
         )
 
+    evidence_schema = raw.get("state_evidence_schema")
+    if "state_evidence_schema" in raw and evidence_schema != STATE_EVIDENCE_SCHEMA:
+        raise DescriptorError(f"unsupported descriptor.state_evidence_schema {evidence_schema!r}")
+
     mode = _require(raw, "mode", "")
     if mode not in MODES:
         raise DescriptorError(
@@ -437,6 +454,7 @@ def parse_descriptor(raw: dict) -> Descriptor:
         zero_immediate=zero_immediate,
         response=response,
         raw=dict(raw),
+        state_evidence_schema=evidence_schema,
     )
 
 
