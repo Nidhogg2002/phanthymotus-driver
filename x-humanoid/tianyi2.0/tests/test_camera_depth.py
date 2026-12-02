@@ -553,3 +553,4 @@ def test_start_returns_the_declaration_after_the_first_registered_publish(depth_
     result, = started
     assert result["registration_to_color"] == "registered"
     assert result["camera_info"][0]["K"][0] == 460.
+    assert result["camera_info"][0]["vendor"]["body_mount_required"] is True

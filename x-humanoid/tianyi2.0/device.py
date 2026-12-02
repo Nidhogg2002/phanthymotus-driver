@@ -2308,6 +2308,7 @@ class DepthCameraPlugin:
                 measured_on=f"/ob_camera_head/{target}/camera_info",
                 pipeline=["x-humanoid/tianyi2.0/camera_depth"],
                 vendor={"input_topic": "/ob_camera_head/depth/image_raw", "frame_id": frame_id,
+                        "body_mount_required": True,
                         "registration_to_color": "registered" if registered else "unknown"},
             )
         return depth, geometry, declaration, registered
